@@ -1,0 +1,27 @@
+[project]
+name = "telegram-video-sticker-bot"
+version = "0.1.0"
+description = "Telegram bot that turns videos up to 5 seconds long into video stickers and sticker packs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "python-telegram-bot>=21.1,<23",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+stickerbot = "stickerbot.bot:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["stickerbot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
