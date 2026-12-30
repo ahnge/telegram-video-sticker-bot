@@ -285,6 +285,11 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # An album arrives as one message per item; answer it once.
+    album = update.effective_message.media_group_id
+    if album and context.user_data.get("unsupported_album") == album:
+        return
+    context.user_data["unsupported_album"] = album
     await update.effective_message.reply_text(
         "I can only make stickers from videos, GIFs and video notes up to "
         f"{MAX_INPUT_SECONDS:g} seconds long. /help"
@@ -489,7 +494,9 @@ def build_application(token: str, store: Storage) -> Application:
     # Not stickers: people send those to reply to them with /remove.
     app.add_handler(
         MessageHandler(
-            private & (filters.PHOTO | filters.Document.ALL | filters.AUDIO | filters.VOICE),
+            private
+            & filters.UpdateType.MESSAGE  # not again when a caption is edited
+            & (filters.PHOTO | filters.Document.ALL | filters.AUDIO | filters.VOICE),
             handle_unsupported,
         )
     )

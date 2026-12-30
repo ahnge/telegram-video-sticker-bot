@@ -1,9 +1,18 @@
+import asyncio
 import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from telegram import Update
 
-from stickerbot.bot import DEFAULT_EMOJI, build_application, new_pack_name, pick_emoji
+from stickerbot.bot import (
+    DEFAULT_EMOJI,
+    build_application,
+    handle_unsupported,
+    new_pack_name,
+    pick_emoji,
+)
 from stickerbot.storage import Storage
 
 
@@ -86,3 +95,24 @@ def test_storage_roundtrip():
 def test_application_builds():
     app = build_application("123456:TEST-TOKEN", Storage(":memory:"))
     assert sum(len(group) for group in app.handlers.values()) >= 14
+
+
+def test_unsupported_album_gets_one_reply():
+    reply = AsyncMock()
+    context = SimpleNamespace(user_data={})
+    for album in ["a", "a", "a", "b", None, None]:
+        message = SimpleNamespace(media_group_id=album, reply_text=reply)
+        asyncio.run(handle_unsupported(SimpleNamespace(effective_message=message), context))
+    assert reply.await_count == 4  # one per album, one per single photo
+
+
+def test_editing_a_photo_caption_is_ignored():
+    app = build_application("123456:TEST-TOKEN", Storage(":memory:"))
+    message = {
+        "message_id": 1, "date": 1, "edit_date": 2, "caption": "new",
+        "chat": {"id": 1, "type": "private", "first_name": "T"},
+        "from": {"id": 1, "is_bot": False, "first_name": "T"},
+        "photo": [{"file_id": "p", "file_unique_id": "p", "width": 1, "height": 1}],
+    }
+    update = Update.de_json({"update_id": 1, "edited_message": message}, app.bot)
+    assert not any(h.check_update(update) for h in app.handlers[0])
