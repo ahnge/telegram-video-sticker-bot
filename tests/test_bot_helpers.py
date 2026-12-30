@@ -1,6 +1,18 @@
+import asyncio
 import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from stickerbot.bot import DEFAULT_EMOJI, build_application, new_pack_name, pick_emoji
+import pytest
+from telegram import Update
+
+from stickerbot.bot import (
+    DEFAULT_EMOJI,
+    build_application,
+    handle_unsupported,
+    new_pack_name,
+    pick_emoji,
+)
 from stickerbot.storage import Storage
 
 
@@ -10,6 +22,44 @@ def test_pick_emoji():
     assert pick_emoji(None) == DEFAULT_EMOJI
     assert pick_emoji("my cat lol") == DEFAULT_EMOJI
     assert pick_emoji("🔥 fire") == DEFAULT_EMOJI
+
+
+@pytest.mark.parametrize("text", ["привет", "မင်္ဂလာပါ", "ကြောင်", "猫", "สวัสดี", "123", "!", "🔥ကြောင်"])
+def test_pick_emoji_ignores_words_in_any_script(text):
+    assert pick_emoji(text) == DEFAULT_EMOJI
+
+
+@pytest.mark.parametrize("emoji", ["❤️", "🇲🇲", "1️⃣", "👨‍👩‍👧‍👦", "👩🏽‍❤️‍💋‍👩🏽", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "🏳️‍🌈", "☺️", "🫠"])
+def test_pick_emoji_accepts_multi_codepoint_emoji(emoji):
+    assert pick_emoji(emoji) == emoji
+    assert pick_emoji(f"{emoji}{emoji} 🔥") == emoji
+    assert len(f"add:{2**40}:{emoji}".encode()) <= 64  # callback data limit
+
+
+@pytest.mark.parametrize(
+    ("content", "handler"),
+    [
+        ({"photo": [{"file_id": "p", "file_unique_id": "p", "width": 1, "height": 1}]}, "handle_unsupported"),
+        ({"document": {"file_id": "d", "file_unique_id": "d", "mime_type": "application/pdf"}}, "handle_unsupported"),
+        ({"document": {"file_id": "d", "file_unique_id": "d", "mime_type": "video/mp4"}}, "handle_video"),
+        ({"text": "My pack"}, "handle_title"),
+        (
+            {"sticker": {"file_id": "s", "file_unique_id": "s", "type": "regular", "width": 512,
+                         "height": 512, "is_animated": False, "is_video": True}},
+            None,
+        ),
+    ],
+)
+def test_message_routing(content, handler):
+    app = build_application("123456:TEST-TOKEN", Storage(":memory:"))
+    chat = {"id": 1, "type": "private", "first_name": "T"}
+    user = {"id": 1, "is_bot": False, "first_name": "T"}
+    update = Update.de_json(
+        {"update_id": 1, "message": {"message_id": 1, "date": 1, "chat": chat, "from": user, **content}},
+        app.bot,
+    )
+    matched = [h.callback.__name__ for h in app.handlers[0] if h.check_update(update)]
+    assert (matched[0] if matched else None) == handler
 
 
 def test_pack_name_is_valid_for_telegram():
@@ -45,3 +95,24 @@ def test_storage_roundtrip():
 def test_application_builds():
     app = build_application("123456:TEST-TOKEN", Storage(":memory:"))
     assert sum(len(group) for group in app.handlers.values()) >= 14
+
+
+def test_unsupported_album_gets_one_reply():
+    reply = AsyncMock()
+    context = SimpleNamespace(user_data={})
+    for album in ["a", "a", "a", "b", None, None]:
+        message = SimpleNamespace(media_group_id=album, reply_text=reply)
+        asyncio.run(handle_unsupported(SimpleNamespace(effective_message=message), context))
+    assert reply.await_count == 4  # one per album, one per single photo
+
+
+def test_editing_a_photo_caption_is_ignored():
+    app = build_application("123456:TEST-TOKEN", Storage(":memory:"))
+    message = {
+        "message_id": 1, "date": 1, "edit_date": 2, "caption": "new",
+        "chat": {"id": 1, "type": "private", "first_name": "T"},
+        "from": {"id": 1, "is_bot": False, "first_name": "T"},
+        "photo": [{"file_id": "p", "file_unique_id": "p", "width": 1, "height": 1}],
+    }
+    update = Update.de_json({"update_id": 1, "edited_message": message}, app.bot)
+    assert not any(h.check_update(update) for h in app.handlers[0])

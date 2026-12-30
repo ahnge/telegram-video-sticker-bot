@@ -27,6 +27,9 @@ STICKER_FPS = 30
 # Aim slightly under the hard limits so container rounding never tips us over.
 _TARGET_SECONDS = 2.95
 _INPUT_TOLERANCE = 0.1
+# Videos this close to the target just lose their last few frames. That isn't
+# noticeable, so it isn't reported as sped up or trimmed.
+_UNNOTICEABLE_CUT = 0.1
 _MIN_BITRATE = 40_000
 
 FIT_SPEEDUP = "speedup"
@@ -54,7 +57,7 @@ class StickerResult:
     width: int
     height: int
     speed_factor: float  # 1.0 unless the video was sped up to fit
-    trimmed: bool
+    trimmed: bool  # False when only an unnoticeable few frames were cut
 
 
 def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -132,7 +135,9 @@ def convert_to_sticker(
     out_duration = info.duration
     if info.duration > _TARGET_SECONDS:
         out_duration = _TARGET_SECONDS
-        if fit == FIT_SPEEDUP:
+        if info.duration <= _TARGET_SECONDS + _UNNOTICEABLE_CUT:
+            pass
+        elif fit == FIT_SPEEDUP:
             speed = info.duration / _TARGET_SECONDS
         else:
             trimmed = True
