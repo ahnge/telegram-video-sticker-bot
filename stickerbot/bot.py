@@ -15,6 +15,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     InputSticker,
     Message,
     Update,
@@ -268,7 +269,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         packs = storage(context).list_packs(user.id)
         await message.reply_sticker(
-            dst.read_bytes(),
+            # Telegram goes by the file name: without .webm it stores the video
+            # as a broken image that can't be added to a pack.
+            InputFile(dst.read_bytes(), filename="sticker.webm"),
             emoji=emoji,
             reply_markup=choose_pack_keyboard(packs, emoji),
         )
