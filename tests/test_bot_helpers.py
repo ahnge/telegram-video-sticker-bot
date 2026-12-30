@@ -134,7 +134,7 @@ def test_sticker_is_uploaded_as_webm(monkeypatch):
     )
     context = SimpleNamespace(
         user_data={},
-        application=SimpleNamespace(bot_data={"storage": Storage(":memory:")}),
+        application=SimpleNamespace(bot_data={"storage": Storage(":memory:"), "conversion_slots": asyncio.Semaphore(1)}),
     )
     update = SimpleNamespace(effective_message=message, effective_user=SimpleNamespace(id=1))
     asyncio.run(handle_video(update, context))

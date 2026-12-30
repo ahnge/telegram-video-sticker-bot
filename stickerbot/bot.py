@@ -9,6 +9,8 @@ import os
 import re
 import secrets
 import tempfile
+from collections import deque
+from collections.abc import Awaitable
 from pathlib import Path
 
 from telegram import (
@@ -18,10 +20,11 @@ from telegram import (
     InputFile,
     InputSticker,
     Message,
+    StickerSet,
     Update,
 )
 from telegram.constants import ChatAction, ParseMode, StickerFormat
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -48,6 +51,7 @@ DEFAULT_EMOJI = "🙂"
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API download limit
 MAX_TITLE_LENGTH = 64
 MAX_PACKS_PER_USER = 20
+MAX_CONVERSIONS = 2  # ffmpeg runs at the same time, across all users
 
 # One emoji: a flag, a keycap, or a pictograph with optional skin tone, tag
 # sequence (e.g. the flag of Scotland) and zero-width-joined parts.
@@ -119,6 +123,20 @@ def friendly_error(exc: TelegramError) -> str:
     if "peer_id_invalid" in lowered or "user not found" in lowered:
         return "Telegram wouldn't let me create a pack for you. Send /start and try again."
     return f"Telegram refused: {text}"
+
+
+def outcome_unknown(exc: TelegramError) -> bool:
+    """True if the request may have worked although no answer came back."""
+    # BadRequest is a NetworkError to python-telegram-bot, but it is an answer.
+    return isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+
+
+async def best_effort(call: Awaitable[object]) -> None:
+    """Await a cosmetic Telegram call whose failure shouldn't stop the handler."""
+    try:
+        await call
+    except TelegramError as exc:
+        log.info("ignored: %s", exc)
 
 
 # --- commands ---------------------------------------------------------------
@@ -253,12 +271,23 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     fit = storage(context).get_fit(user.id, FIT_SPEEDUP)
     await message.reply_chat_action(ChatAction.CHOOSE_STICKER)
 
+    # This handler doesn't block other updates (see build_application). Each
+    # user's videos still go one by one, so one user can't take every slot.
+    user_turn = context.user_data.setdefault("conversion_lock", asyncio.Lock())
+    async with user_turn:
+        await _convert_and_reply(message, context, user.id, media, emoji, fit)
+
+
+async def _convert_and_reply(
+    message: Message, context: ContextTypes.DEFAULT_TYPE, user_id: int, media, emoji: str, fit: str
+) -> None:
     with tempfile.TemporaryDirectory(prefix="sticker-") as tmp:
         src, dst = Path(tmp) / "input", Path(tmp) / "sticker.webm"
         try:
             tg_file = await media.get_file()
             await tg_file.download_to_drive(src)
-            result = await asyncio.to_thread(convert_to_sticker, src, dst, fit)
+            async with context.application.bot_data["conversion_slots"]:
+                result = await asyncio.to_thread(convert_to_sticker, src, dst, fit)
         except ConversionError as exc:
             await message.reply_text(str(exc))
             return
@@ -267,7 +296,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text("I couldn't download that video. Please try again.")
             return
 
-        packs = storage(context).list_packs(user.id)
+        packs = storage(context).list_packs(user_id)
         await message.reply_sticker(
             # Telegram goes by the file name: without .webm it stores the video
             # as a broken image that can't be added to a pack.
@@ -315,16 +344,31 @@ async def on_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not sticker or not pack:
         await query.answer("That pack or sticker is no longer available.", show_alert=True)
         return
+    # A second tap can arrive before the buttons are gone.
+    added = context.user_data.setdefault("added", deque(maxlen=100))
+    if (query.message.message_id, pack.id) in added:
+        await best_effort(query.answer("Already added."))
+        return
     try:
         await context.bot.add_sticker_to_set(
             user.id, pack.name, _input_sticker(sticker.file_id, emoji)
         )
     except TelegramError as exc:
-        await query.answer()
-        await query.message.reply_text(friendly_error(exc))
+        await best_effort(query.answer())
+        if outcome_unknown(exc):
+            await query.message.reply_text(
+                "Telegram didn't answer in time, so the sticker may or may not be in "
+                f'<a href="{pack.link}">{html.escape(pack.title)}</a>. '
+                "Check the pack before you try again.",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        else:
+            await query.message.reply_text(friendly_error(exc))
         return
-    await query.answer("Added!")
-    await query.edit_message_reply_markup(None)
+    added.append((query.message.message_id, pack.id))
+    await best_effort(query.answer("Added!"))
+    await best_effort(query.edit_message_reply_markup(None))
     await query.message.reply_text(
         f'Added to <a href="{pack.link}">{html.escape(pack.title)}</a>.',
         parse_mode=ParseMode.HTML,
@@ -357,6 +401,19 @@ async def on_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def _find_created_pack(
+    context: ContextTypes.DEFAULT_TYPE, name: str, exc: TelegramError
+) -> StickerSet | None:
+    """After a failed create, return the pack if Telegram made it after all."""
+    # Names are random, so an occupied one was taken by our own earlier attempt.
+    if not outcome_unknown(exc) and "occupied" not in str(exc).lower():
+        return None
+    try:
+        return await context.bot.get_sticker_set(name)
+    except TelegramError:
+        return None
+
+
 async def handle_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     pending = context.user_data.get("awaiting_title")
@@ -369,14 +426,22 @@ async def handle_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     user = update.effective_user
-    name = new_pack_name(user.id, context.bot.username)
+    # Keep the name across attempts, so a retry can't create a second pack.
+    name = pending.setdefault("name", new_pack_name(user.id, context.bot.username))
     try:
         await context.bot.create_new_sticker_set(
             user.id, name, title, [_input_sticker(pending["file_id"], pending["emoji"])]
         )
     except TelegramError as exc:
-        await message.reply_text(friendly_error(exc))
-        return
+        created = await _find_created_pack(context, name, exc)
+        if created is None:
+            await message.reply_text(
+                "Telegram didn't answer in time. Send the title again to retry."
+                if outcome_unknown(exc)
+                else friendly_error(exc)
+            )
+            return
+        title = created.title
     context.user_data.pop("awaiting_title", None)
     pack = storage(context).add_pack(user.id, name, title)
     try:
@@ -477,6 +542,7 @@ async def _post_init(app: Application) -> None:
 def build_application(token: str, store: Storage) -> Application:
     app = ApplicationBuilder().token(token).post_init(_post_init).build()
     app.bot_data["storage"] = store
+    app.bot_data["conversion_slots"] = asyncio.Semaphore(MAX_CONVERSIONS)
 
     private = filters.ChatType.PRIVATE
     video_like = (
@@ -493,7 +559,7 @@ def build_application(token: str, store: Storage) -> Application:
     app.add_handler(CommandHandler("delpack", delpack_command, filters=private))
     app.add_handler(CommandHandler("remove", remove_command, filters=private))
     app.add_handler(CommandHandler("mode", mode_command, filters=private))
-    app.add_handler(MessageHandler(private & video_like, handle_video))
+    app.add_handler(MessageHandler(private & video_like, handle_video, block=False))
     # Not stickers: people send those to reply to them with /remove.
     app.add_handler(
         MessageHandler(
