@@ -10,9 +10,11 @@ from stickerbot.bot import (
     DEFAULT_EMOJI,
     build_application,
     handle_unsupported,
+    handle_video,
     new_pack_name,
     pick_emoji,
 )
+from stickerbot.convert import StickerResult
 from stickerbot.storage import Storage
 
 
@@ -116,3 +118,26 @@ def test_editing_a_photo_caption_is_ignored():
     }
     update = Update.de_json({"update_id": 1, "edited_message": message}, app.bot)
     assert not any(h.check_update(update) for h in app.handlers[0])
+
+
+def test_sticker_is_uploaded_as_webm(monkeypatch):
+    def fake_convert(src, dst, fit):
+        dst.write_bytes(b"webm")
+        return StickerResult(dst, 4, 2.0, 512, 288, 1.0, False)
+
+    monkeypatch.setattr("stickerbot.bot.convert_to_sticker", fake_convert)
+    tg_file = SimpleNamespace(download_to_drive=AsyncMock())
+    video = SimpleNamespace(duration=2, file_size=10, get_file=AsyncMock(return_value=tg_file))
+    message = SimpleNamespace(
+        video=video, caption=None, reply_text=AsyncMock(),
+        reply_chat_action=AsyncMock(), reply_sticker=AsyncMock(),
+    )
+    context = SimpleNamespace(
+        user_data={},
+        application=SimpleNamespace(bot_data={"storage": Storage(":memory:")}),
+    )
+    update = SimpleNamespace(effective_message=message, effective_user=SimpleNamespace(id=1))
+    asyncio.run(handle_video(update, context))
+
+    upload = message.reply_sticker.await_args.args[0]
+    assert (upload.filename, upload.mimetype) == ("sticker.webm", "video/webm")
