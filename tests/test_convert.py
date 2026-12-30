@@ -3,6 +3,7 @@ import subprocess
 import pytest
 
 from stickerbot.convert import (
+    FIT_SPEEDUP,
     FIT_TRIM,
     MAX_STICKER_BYTES,
     ConversionError,
@@ -74,6 +75,14 @@ def test_five_second_video_can_be_trimmed(tmp_path):
     result = convert_to_sticker(src, tmp_path / "out.webm", fit=FIT_TRIM)
     assert result.duration <= 3.0
     assert result.trimmed and result.speed_factor == 1.0
+
+
+@pytest.mark.parametrize("fit", [FIT_SPEEDUP, FIT_TRIM])
+def test_three_second_video_is_not_reported_as_changed(tmp_path, fit):
+    src = make_video(tmp_path / "in.mp4", 3)
+    result = convert_to_sticker(src, tmp_path / "out.webm", fit=fit)
+    assert 2.9 <= result.duration <= 3.0
+    assert result.speed_factor == 1.0 and not result.trimmed
 
 
 def test_noisy_video_still_fits_size_limit(tmp_path):

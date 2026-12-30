@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import os
+import re
 import secrets
 import tempfile
 from pathlib import Path
@@ -47,6 +48,21 @@ MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API download limit
 MAX_TITLE_LENGTH = 64
 MAX_PACKS_PER_USER = 20
 
+# One emoji: a flag, a keycap, or a pictograph with optional skin tone, tag
+# sequence (e.g. the flag of Scotland) and zero-width-joined parts.
+_PICTOGRAPH = (
+    "[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff\u24c2"
+    "\u25a0-\u27bf\u2900-\u297f\u2b00-\u2bff\u3030\u303d\u3297\u3299"
+    "\U0001f000-\U0001f1e5\U0001f200-\U0001f3fa\U0001f400-\U0001faff]"
+    "[\ufe0f\U0001f3fb-\U0001f3ff]?"
+)
+_EMOJI = (
+    "(?:[\U0001f1e6-\U0001f1ff]{2}"
+    "|[0-9#*]\ufe0f?\u20e3"
+    f"|{_PICTOGRAPH}(?:[\U000e0020-\U000e007e]{{1,6}}\U000e007f)?(?:\u200d{_PICTOGRAPH}){{0,3}})"
+)
+_EMOJI_CAPTION = re.compile(rf"({_EMOJI})(?:\s*{_EMOJI})*")
+
 HELP_TEXT = (
     "Send me a video, GIF or video note up to <b>5 seconds</b> long and I'll "
     "turn it into a Telegram video sticker.\n\n"
@@ -70,11 +86,9 @@ def storage(context: ContextTypes.DEFAULT_TYPE) -> Storage:
 
 
 def pick_emoji(caption: str | None) -> str:
-    """Use the caption as the sticker's emoji when it plausibly is one."""
-    text = (caption or "").strip()
-    if not text or len(text) > 12 or any(ch.isascii() for ch in text):
-        return DEFAULT_EMOJI
-    return text
+    """Use the caption's first emoji, if the caption is nothing but emoji."""
+    match = _EMOJI_CAPTION.fullmatch((caption or "").strip())
+    return match.group(1) if match else DEFAULT_EMOJI
 
 
 def new_pack_name(user_id: int, bot_username: str) -> str:
@@ -268,6 +282,13 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(
             "Trimmed to the first 3 seconds (Telegram's limit). Use /mode to speed up instead."
         )
+
+
+async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "I can only make stickers from videos, GIFs and video notes up to "
+        f"{MAX_INPUT_SECONDS:g} seconds long. /help"
+    )
 
 
 # --- buttons ------------------------------------------------------------------
@@ -465,6 +486,13 @@ def build_application(token: str, store: Storage) -> Application:
     app.add_handler(CommandHandler("remove", remove_command, filters=private))
     app.add_handler(CommandHandler("mode", mode_command, filters=private))
     app.add_handler(MessageHandler(private & video_like, handle_video))
+    # Not stickers: people send those to reply to them with /remove.
+    app.add_handler(
+        MessageHandler(
+            private & (filters.PHOTO | filters.Document.ALL | filters.AUDIO | filters.VOICE),
+            handle_unsupported,
+        )
+    )
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_title))
     app.add_handler(CallbackQueryHandler(on_add, pattern=r"^add:\d+:"))
     app.add_handler(CallbackQueryHandler(on_new, pattern=r"^new:"))
